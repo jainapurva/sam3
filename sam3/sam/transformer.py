@@ -8,7 +8,7 @@ from typing import Tuple, Type
 
 import torch
 import torch.nn.functional as F
-from sam3.sam.rope import apply_rotary_enc, apply_rotary_enc_real, compute_axial_cis
+from sam3.model.vitdet import compute_2d_axial_rope_frequencies
 from torch import nn, Tensor
 
 from .common import MLPBlock
@@ -275,21 +275,20 @@ class RoPEAttention(Attention):
         # this is needed for cross-attention to memories
         rope_k_repeat=False,
         feat_sizes=(64, 64),  # [w, h] for stride 16 feats at 1024 resolution
-        use_rope_real=False,
+        use_rope_real=False,  # kept for backward compat, no longer needed
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
-        self.use_rope_real = use_rope_real
-        self.compute_cis = partial(
-            compute_axial_cis, dim=self.internal_dim // self.num_heads, theta=rope_theta
+        head_dim = self.internal_dim // self.num_heads
+        self.compute_rope_freqs = partial(
+            compute_2d_axial_rope_frequencies, dim=head_dim, theta=rope_theta
         )
         device = torch.device("cuda") if torch.cuda.is_available() else None
-        self.freqs_cis = self.compute_cis(
-            end_x=feat_sizes[0], end_y=feat_sizes[1], device=device
+        cos, sin = self.compute_rope_freqs(
+            end_x=feat_sizes[0], end_y=feat_sizes[1],
         )
-        if self.use_rope_real:
-            self.freqs_cis_real = self.freqs_cis.real
-            self.freqs_cis_imag = self.freqs_cis.imag
+        self.rope_cos = cos.to(device=device) if device else cos
+        self.rope_sin = sin.to(device=device) if device else sin
         self.rope_k_repeat = rope_k_repeat
 
     def forward(
@@ -305,41 +304,42 @@ class RoPEAttention(Attention):
         k = self._separate_heads(k, self.num_heads)
         v = self._separate_heads(v, self.num_heads)
 
-        # Apply rotary position encoding
+        # Recompute frequencies if spatial resolution changed
         w = h = math.sqrt(q.shape[-2])
-        if self.freqs_cis.shape[0] != q.shape[-2]:
-            self.freqs_cis = self.compute_cis(end_x=w, end_y=h, device=q.device)
-            self.freqs_cis_real = self.freqs_cis.real
-            self.freqs_cis_imag = self.freqs_cis.imag
-        if q.shape[-2] != k.shape[-2]:
+        if self.rope_cos.shape[0] != q.shape[-2]:
+            self.rope_cos, self.rope_sin = self.compute_rope_freqs(
+                end_x=int(w), end_y=int(h),
+            )
+            self.rope_cos = self.rope_cos.to(device=q.device)
+            self.rope_sin = self.rope_sin.to(device=q.device)
+        num_k_rope = k.size(-2) - num_k_exclude_rope
+        if q.shape[-2] != num_k_rope:
             assert self.rope_k_repeat
 
-        num_k_rope = k.size(-2) - num_k_exclude_rope
-        if self.use_rope_real:
-            q, k[:, :, :num_k_rope] = apply_rotary_enc_real(
-                q,
-                k[:, :, :num_k_rope],
-                freqs_cis_real=self.freqs_cis_real,
-                freqs_cis_imag=self.freqs_cis_imag,
-                repeat_freqs_k=self.rope_k_repeat,
+        cos, sin = self.rope_cos, self.rope_sin
+
+        if self.rope_k_repeat:
+            q, _ = F.apply_rotary_emb(
+                q, q, cos, sin, seq_dim=2, interleaved=True
+            )
+            r = num_k_rope // q.shape[-2]
+            cos_k = cos.repeat(r, 1)
+            sin_k = sin.repeat(r, 1)
+            _, k_rope = F.apply_rotary_emb(
+                k[:, :, :num_k_rope], k[:, :, :num_k_rope],
+                cos_k, sin_k, seq_dim=2, interleaved=True
             )
         else:
-            q, k[:, :, :num_k_rope] = apply_rotary_enc(
-                q,
-                k[:, :, :num_k_rope],
-                self.freqs_cis,
-                repeat_freqs_k=self.rope_k_repeat,
+            q, k_rope = F.apply_rotary_emb(
+                q, k[:, :, :num_k_rope], cos, sin, seq_dim=2, interleaved=True
             )
 
+        if num_k_exclude_rope > 0:
+            k = torch.cat([k_rope, k[:, :, num_k_rope:]], dim=2)
+        else:
+            k = torch.cat([k_rope], dim=2) if num_k_rope < k.size(2) else k_rope
+
         dropout_p = self.dropout_p if self.training else 0.0
-        # Attention
-        # with torch.backends.cuda.sdp_kernel(
-        #     enable_flash=USE_FLASH_ATTN,
-        #     # if Flash attention kernel is off, then math kernel needs to be enabled
-        #     enable_math=(OLD_GPU and dropout_p > 0.0) or MATH_KERNEL_ON,
-        #     enable_mem_efficient=OLD_GPU,
-        # ):
-        # Let's trust the dispatcher....
         if self.use_fa3:
             from sam3.perflib.fa3 import flash_attn_func
 

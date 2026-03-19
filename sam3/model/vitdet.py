@@ -31,65 +31,32 @@ from torch import Tensor
 from .model_misc import LayerScale
 
 
-def init_t_xy(
-    end_x: int, end_y: int, scale: float = 1.0, offset: int = 0
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    t = torch.arange(end_x * end_y, dtype=torch.float32)
-    t_x = (t % end_x).float()
-    t_y = torch.div(t, end_x, rounding_mode="floor").float()
-    return t_x * scale + offset, t_y * scale + offset
-
-
-def compute_axial_cis(
+def compute_2d_axial_rope_frequencies(
     dim: int,
     end_x: int,
     end_y: int,
     theta: float = 10000.0,
     scale_pos: float = 1.0,
     offset: int = 0,
-) -> torch.Tensor:
-    freqs_x = 1.0 / (theta ** (torch.arange(0, dim, 4)[: (dim // 4)].float() / dim))
-    freqs_y = 1.0 / (theta ** (torch.arange(0, dim, 4)[: (dim // 4)].float() / dim))
-
-    t_x, t_y = init_t_xy(end_x, end_y, scale_pos, offset)
-    freqs_x = torch.outer(t_x, freqs_x)
-    freqs_y = torch.outer(t_y, freqs_y)
-    freqs_cis_x = torch.polar(torch.ones_like(freqs_x), freqs_x)
-    freqs_cis_y = torch.polar(torch.ones_like(freqs_y), freqs_y)
-    return torch.cat([freqs_cis_x, freqs_cis_y], dim=-1)
-
-
-def reshape_for_broadcast(freqs_cis: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-    ndim = x.ndim
-    assert 0 <= 1 < ndim
-    assert freqs_cis.shape == (x.shape[-2], x.shape[-1])
-    shape = [d if i >= ndim - 2 else 1 for i, d in enumerate(x.shape)]
-    return freqs_cis.view(*shape)
-
-
-def apply_rotary_enc(
-    xq: torch.Tensor,
-    xk: torch.Tensor,
-    freqs_cis: torch.Tensor,
-    repeat_freqs_k: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    xq_ = torch.view_as_complex(xq.float().reshape(*xq.shape[:-1], -1, 2))
-    xk_ = (
-        torch.view_as_complex(xk.float().reshape(*xk.shape[:-1], -1, 2))
-        if xk.shape[-2] != 0
-        else None
+    """Compute 2D axial RoPE cos/sin for use with F.apply_rotary_emb(interleaved=True).
+
+    Head dimension is split in half: first half encodes x-position, second half
+    encodes y-position. Returns cos/sin of shape [end_x * end_y, dim] with values
+    repeat-interleaved for the interleaved pair layout.
+    """
+    inv_freq = 1.0 / (
+        theta ** (torch.arange(0, dim, 4, dtype=torch.float32)[: dim // 4] / dim)
     )
-    freqs_cis = reshape_for_broadcast(freqs_cis, xq_)
-    xq_out = torch.view_as_real(xq_ * freqs_cis).flatten(3)
-    if xk_ is None:
-        # no keys to rotate, due to dropout
-        return xq_out.type_as(xq).to(xq.device), xk
-    # repeat freqs along seq_len dim to match k seq_len
-    if repeat_freqs_k:
-        r = xk_.shape[-2] // xq_.shape[-2]
-        freqs_cis = freqs_cis.repeat(*([1] * (freqs_cis.ndim - 2)), r, 1)
-    xk_out = torch.view_as_real(xk_ * freqs_cis).flatten(3)
-    return xq_out.type_as(xq).to(xq.device), xk_out.type_as(xk).to(xk.device)
+    t = torch.arange(end_x * end_y, dtype=torch.float32)
+    t_x = (t % end_x) * scale_pos + offset
+    t_y = torch.div(t, end_x, rounding_mode="floor") * scale_pos + offset
+    freqs_x = torch.outer(t_x, inv_freq)
+    freqs_y = torch.outer(t_y, inv_freq)
+    freqs = torch.cat([freqs_x, freqs_y], dim=-1)
+    cos = freqs.cos().repeat_interleave(2, dim=-1)
+    sin = freqs.sin().repeat_interleave(2, dim=-1)
+    return cos, sin
 
 
 def window_partition(x: Tensor, window_size: int) -> Tuple[Tensor, Tuple[int, int]]:
@@ -422,48 +389,43 @@ class Attention(nn.Module):
 
     def _setup_rope_freqs(self) -> None:
         if not self.use_rope:
-            self.freqs_cis = None
+            self.rope_cos = None
+            self.rope_sin = None
             return
 
         assert self.input_size is not None
-        # determine rope input size
         if self.rope_pt_size is None:
             self.rope_pt_size = self.input_size
 
-        # initialize 2d rope freqs
-        self.compute_cis = partial(
-            compute_axial_cis,
+        self.compute_rope_freqs = partial(
+            compute_2d_axial_rope_frequencies,
             dim=self.head_dim,
             theta=self.rope_theta,
         )
 
-        # interpolate rope
         scale_pos = 1.0
         if self.rope_interp:
             scale_pos = self.rope_pt_size[0] / self.input_size[0]
-        # get scaled freqs_cis
-        freqs_cis = self.compute_cis(
+        cos, sin = self.compute_rope_freqs(
             end_x=self.input_size[0],
             end_y=self.input_size[1],
             scale_pos=scale_pos,
         )
         if self.cls_token:
-            t = torch.zeros(
-                self.head_dim // 2,
-                dtype=torch.float32,
-                device=freqs_cis.device,
-            )
-            cls_freqs_cis = torch.polar(torch.ones_like(t), t)[None, :]
-            freqs_cis = torch.cat([cls_freqs_cis, freqs_cis], dim=0)
+            cos = torch.cat([torch.ones(1, self.head_dim), cos], dim=0)
+            sin = torch.cat([torch.zeros(1, self.head_dim), sin], dim=0)
 
-        self.register_buffer("freqs_cis", freqs_cis)
+        self.register_buffer("rope_cos", cos)
+        self.register_buffer("rope_sin", sin)
 
     def _apply_rope(self, q, k) -> Tuple[Tensor, Tensor]:
         if not self.use_rope:
             return q, k
 
-        assert self.freqs_cis is not None
-        return apply_rotary_enc(q, k, freqs_cis=self.freqs_cis)
+        assert self.rope_cos is not None
+        return F.apply_rotary_emb(
+            q, k, self.rope_cos, self.rope_sin, seq_dim=2, interleaved=True
+        )
 
     def forward(self, x: Tensor) -> Tensor:
         s = 1 if self.cls_token else 0  # used to exclude cls_token
